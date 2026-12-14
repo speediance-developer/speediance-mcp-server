@@ -5,6 +5,10 @@ Exposes the read-only Speediance Open API (v1) as MCP tools over stdio.
 API reference: speediance-open-api.md (developer portal -> API Docs, for AI agents).
 
 与现版对外文档对齐的要点：
+    - 对外接口不返回 user_id，/v1/me 也不返回出生日期；用户身份由 access token 隐式确定
+    - 响应中无值的字段整体不返回，不会出现 null
+    - 健康数据只来自速境硬件，第三方同步的数据不返回
+    - /v1/daily-metrics 支持 night_hrv（夜间心率变异性，ms）
     - /v1/workouts 的 source 收敛为 monster / bike / ai / general / all（不区分大小写，默认 monster）
     - /v1/sleep 的 limit 为 1-30 天（默认 10），返回睡眠分期时长（分钟）
     - 错误码新增 40306：账号需要 Wellness+ / Wellness Go 会员
@@ -46,12 +50,13 @@ VALID_GOAL_STATUSES = {"in_progress", "paused", "ended"}
 
 # GET /v1/daily-metrics/{metric} 支持的指标（接口区分大小写，客户端做了容错归一化）
 VALID_DAILY_METRICS = {
-    "walking_asymmetry", "hrv", "blood_oxygen", "heart_rate",
+    "walking_asymmetry", "hrv", "night_hrv", "blood_oxygen", "heart_rate",
     "respiratory_rate", "vo2max", "skin_temperature",
 }
 DAILY_METRIC_UNITS = {
     "walking_asymmetry": "%",
     "hrv": "ms",
+    "night_hrv": "ms",
     "blood_oxygen": "%",
     "heart_rate": "bpm",
     "respiratory_rate": "breaths/min",
@@ -185,7 +190,8 @@ def json_dumps(value: Any) -> str:
 @mcp.tool
 def get_user_profile() -> dict[str, Any]:
     """
-    获取当前用户基本信息（用户 ID、昵称、生理性别、出生日期、年龄）。需要 profile:read 权限。
+    获取当前用户基本信息（昵称、生理性别、年龄）。需要 profile:read 权限。
+    不返回用户 ID、手机号、邮箱与出生日期；用户身份由 access token 隐式确定。
     建议先调用本接口确认 token 有效。
     """
     return _request("GET", "/v1/me")
@@ -256,7 +262,7 @@ def get_workout_detail(workout_id: str, language: str = "zh-CN") -> dict[str, An
     sets[] 除基础字段外，还可能有 target_repetitions、distance_m、pace_sec_per_500m、
     stroke_rate_spm、avg_pull_n、avg_speed_mps，以及按次（每个 repetition）展开的
     base_weight_kg / extra_weight_kg / average_load_kg 与左右向心速度、功率数组
-    （无逐次数据时为 null）。
+    （无逐次数据时不返回）。
     """
     if not workout_id or not workout_id.strip():
         raise ValueError("workout_id 不能为空")
@@ -306,16 +312,17 @@ def get_body_metrics() -> dict[str, Any]:
     """
     获取最新身体指标（每个指标一条，取该指标的最新值）。需要 body:read 权限。
 
-    响应 records 字段：user_id、metric、value、unit、measured_at。
+    响应 records 字段：metric、value、unit、measured_at；不返回 user_id。
+    数据只来自速境硬件（体脂秤与手环），第三方同步的数据不返回。
     - 体成分：weight、height、bmi、body_fat_percentage、lean_body_mass、ffmi、bone_mass、skeletal_muscle_mass
     - 训练累计：total_training_duration、total_training_volume、total_calories、total_energy（总做功）
     - 围度：chest/waist/hip/upper_arm/forearm/thigh/calf_circumference
     - 力量：chest/shoulder/back/leg_one_rep_max（分部位估算 1RM）
-    - 心率：max_heart_rate、resting_heart_rate（全天静息心率）
+    - 心率：max_heart_rate、resting_heart_rate（夜间静息心率）
     记录顺序：有测量时间的按 measured_at 倒序在前，训练累计与最大心率在最后；
-    measured_at 对 1RM 指标是力量分数最后更新时刻，对训练累计与最大心率恒为 null。
+    measured_at 对 1RM 指标是力量分数最后更新时刻，对训练累计与最大心率不返回。
     unit 随用户单位设置：质量与训练容量/1RM 为 kg 或 lb，身高与围度为 cm 或 in；
-    体脂为 %、FFMI 为 kg/m2、训练时长为 s、卡路里为 kcal、总做功为 J、心率为 bpm、BMI 为 null。
+    体脂为 %、FFMI 为 kg/m2、训练时长为 s、卡路里为 kcal、总做功为 J、心率为 bpm、BMI 不返回。
     无数据的指标不返回（训练累计为 0 也不返回）。
     """
     return _request("GET", "/v1/body-metrics")
@@ -336,7 +343,7 @@ def get_body_fat_measurement(limit: int = 20) -> dict[str, Any]:
     visceral_fat_index、subcutaneous_fat_kg、body_water_kg、protein_mass_kg、bone_mass_kg、
     basal_metabolism_kcal、neck/chest/waist/hip_cm、waist_to_hip_ratio、upper_arm_cm、thigh_cm、
     四肢与躯干的脂肪/肌肉量、device_name。
-    注意：质量字段恒为 kg、长度字段恒为 cm，与用户单位设置无关；秤未测到的指标为 null。
+    注意：质量字段恒为 kg、长度字段恒为 cm，与用户单位设置无关；秤未测到的指标不返回。
     """
     return _request("GET", "/v1/body-fat-measurement", {"limit": _limit(limit)})
 
@@ -349,8 +356,9 @@ def get_daily_metrics(metric: str, start: str, end: Optional[str] = None) -> dic
 
     参数：
     - metric：指标，必填。可选 walking_asymmetry（步行不对称，%）、hrv（HRV，ms）、
-      blood_oxygen（血氧饱和度，%）、heart_rate（心率，bpm）、respiratory_rate（呼吸频率，
-      breaths/min）、vo2max（最大摄氧量，mL/kg/min）、skin_temperature（皮肤温度，°C）
+      night_hrv（夜间心率变异性，ms）、blood_oxygen（血氧饱和度，%）、heart_rate（心率，bpm）、
+      respiratory_rate（呼吸频率，breaths/min）、vo2max（最大摄氧量，mL/kg/min）、
+      skin_temperature（皮肤温度，°C）
     - start：ISO 8601 起始时间（含），必填
     - end：ISO 8601 结束时间（不含），默认当前时间，与 start 间隔不超过 183 天
 
@@ -381,11 +389,12 @@ def get_sleep(limit: int = 10, end: Optional[str] = None) -> dict[str, Any]:
     - limit：天数 1-30，默认 10
     - end：ISO 8601 结束时间（不含），默认当前时间
 
-    响应 records 字段：user_id、assigned_date（睡眠结束所在用户时区日期 yyyy-MM-dd）、
+    响应 records 字段：assigned_date（睡眠结束所在用户时区日期 yyyy-MM-dd）、
     sleep_start_time、sleep_end_time、total_sleep_duration_min（总睡眠，不含清醒）、
     core_sleep_duration_min（浅睡）、deep_sleep_duration_min（深睡）、
     rem_sleep_duration_min（REM）、unclassified_sleep_duration_min（未分类）、
-    awake_duration_min（清醒）。时长均为分钟、两位小数；无睡眠数据的日期不返回。
+    awake_duration_min（清醒）。不返回 user_id；时长均为分钟、两位小数；
+    无睡眠数据的日期不返回，某个睡眠阶段无数据时该字段也不返回。
     """
     params: dict[str, Any] = {"limit": _limit(limit, 30)}
     if end:
