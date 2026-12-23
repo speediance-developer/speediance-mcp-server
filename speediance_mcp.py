@@ -10,7 +10,7 @@ API reference: speediance-open-api.md (developer portal -> API Docs, for AI agen
     - 健康数据只来自速境硬件，第三方同步的数据不返回
     - /v1/daily-metrics 支持 night_hrv（夜间心率变异性，ms）
     - /v1/workouts 的 source 收敛为 monster / bike / ai / general / all（不区分大小写，默认 monster）
-    - /v1/sleep 的 limit 为 1-30 天（默认 10），返回睡眠分期时长（分钟）
+    - /v1/sleep 按 assigned_date 筛选，起止日期均包含，支持同日查询，不跨区间补齐
     - 错误码新增 40306：账号需要 Wellness+ / Wellness Go 会员
 
 Environment variables:
@@ -22,7 +22,7 @@ Environment variables:
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -40,8 +40,19 @@ MAX_RESPONSE_CHARS = int(os.getenv("SPEEDIANCE_MAX_RESPONSE_CHARS", "30000"))
 
 VALID_LANGUAGES = {"zh-CN", "en"}
 
+REQUIRED_SCOPES = {
+    "me": "profile:read",
+    "workouts": "workouts:read",
+    "training-goals": "workouts:read",
+    "body-metrics": "body:read",
+    "body-fat-measurement": "body:read",
+    "daily-metrics": "body:read",
+    "sleep": "sleep:read",
+    "devices": "devices:read",
+}
+
 # GET /v1/workouts?source= 的取值（训练产生方式，接口不区分大小写，默认 monster）
-# monster：Gym Monster / Gym Pal / Ultra；bike：VeloNix；ai：AI 生成或手动录入；
+# monster：Gym Monster / Gym Pal / Ultra；bike：VeloNix；ai：AI 生成；
 # general：综合训练（Strap / 手动 / NANO）；all：全部来源
 VALID_SOURCES = {"monster", "bike", "ai", "general", "all"}
 
@@ -69,32 +80,37 @@ MAX_RANGE_DAYS = {
     "workouts": 60,
     "training-goals": 366,
     "daily-metrics": 183,
+    "sleep": 30,
 }
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def _parse_iso(value: str, field: str) -> datetime:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field} 必须是 ISO 8601 时间字符串，例如 2026-01-01T00:00:00Z")
+def _parse_time(value: str, field: str) -> date | datetime:
     try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if len(value) == 10 and value[4] == "-" and value[7] == "-":
+            return date.fromisoformat(value)
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError
+        return parsed
     except ValueError as exc:
-        raise ValueError(f"{field} 不是有效的 ISO 8601 时间：{value}") from exc
-    if parsed.tzinfo is None:
-        raise ValueError(f"{field} 必须包含时区，例如 Z 或 +08:00")
-    return parsed
+        raise ValueError(f"{field} 必须为 yyyy-MM-dd 或带时区的 ISO 8601 时间") from exc
 
 
-def _validate_range(start: str, end: str, max_days: int, label: str) -> None:
-    s = _parse_iso(start, "start")
-    e = _parse_iso(end, "end")
-    if e <= s:
-        raise ValueError("end 必须晚于 start")
-    if (e - s).total_seconds() > max_days * 24 * 60 * 60:
-        raise ValueError(f"{label}查询区间不能超过 {max_days} 天，请缩小范围或分批查询")
+def _range_params(start: Optional[str], end: Optional[str], endpoint: str) -> dict[str, str]:
+    # 日期按用户时区解析；省略的边界、日期与时间戳混用时交由服务端计算。
+    params = {k: v.strip() for k, v in (("start", start), ("end", end)) if v is not None}
+    times = {k: _parse_time(v, k) for k, v in params.items()}
+    left, right = times.get("start"), times.get("end")
+    if left is not None and right is not None and type(left) is type(right):
+        if endpoint == "sleep":
+            if right < left:
+                raise ValueError("睡眠查询的 end 不能早于 start")
+        elif right <= left:
+            raise ValueError("end 必须晚于 start")
+        days = MAX_RANGE_DAYS[endpoint]
+        if right - left > timedelta(days=days):
+            raise ValueError(f"{endpoint} 查询区间不能超过 {days} 天，请分批查询")
+    return params
 
 
 def _check_language(language: str) -> None:
@@ -103,7 +119,7 @@ def _check_language(language: str) -> None:
 
 
 def _limit(value: int, maximum: int = 100) -> int:
-    """limit 为 1..maximum 的整数；训练列表与体脂秤默认 20，睡眠默认 10 且上限 30。"""
+    """limit 为 1..maximum 的整数；训练列表与体脂秤默认 20，睡眠默认及上限均为 30。"""
     if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= maximum:
         raise ValueError(f"limit 必须是 1 到 {maximum} 之间的整数")
     return value
@@ -130,49 +146,42 @@ def _request(method: str, path: str, params: Optional[dict[str, Any]] = None) ->
     try:
         payload = response.json()
     except ValueError:
-        excerpt = response.text[:500]
-        raise RuntimeError(
-            f"Speediance API 返回非 JSON 响应，HTTP {response.status_code}：{excerpt}"
-        )
-
-    if response.is_error:
-        # 不回显请求头，避免泄露 access token。
-        message = payload.get("message") if isinstance(payload, dict) else None
-        biz_code = payload.get("code") if isinstance(payload, dict) else None
-        detail = f"Speediance API HTTP {response.status_code}" + (f"：{message}" if message else "")
-        if response.status_code == 401:
-            detail += "；令牌缺失、无效、过期或已撤销，请重新生成令牌（不要重试）"
-        elif response.status_code == 403 and biz_code in (40301, "40301"):
-            detail += "；令牌缺少该接口所需 scope，请在门户重新授权"
-        elif response.status_code == 403 and biz_code in (40306, "40306"):
-            detail += "；该账号不是 Wellness+ / Wellness Go 会员，无法创建令牌或调用开放接口"
-        if response.status_code == 429:
-            reset = response.headers.get("X-RateLimit-Reset")
-            remaining = response.headers.get("X-RateLimit-Remaining")
-            if reset:
-                detail += f"；限流重置时间 X-RateLimit-Reset={reset}（Unix 秒）"
-            if remaining:
-                detail += f"；当前窗口剩余 X-RateLimit-Remaining={remaining}"
-        raise RuntimeError(detail)
+        raise RuntimeError(f"Speediance API 返回非 JSON 响应，HTTP {response.status_code}") from None
 
     if not isinstance(payload, dict):
         raise RuntimeError("Speediance API 响应格式异常：顶层 JSON 应为对象")
 
     # 统一 envelope：code/message/data/trace_id/server_time，code=0 表示成功。
     code = payload.get("code")
-    if code not in (0, "0"):
-        raise RuntimeError(
-            f"Speediance API 业务错误 code={code}, message={payload.get('message', '')}, "
-            f"trace_id={payload.get('trace_id', '')}"
+    if response.is_error or code not in (0, "0"):
+        detail = (
+            f"Speediance API HTTP {response.status_code}, code={code}, "
+            f"message={payload.get('message', '')}, trace_id={payload.get('trace_id', '')}"
         )
+        resource = path.split("/")[2]
+        scope = "workoutdetail:read" if path.startswith("/v1/workouts/") else REQUIRED_SCOPES[resource]
+        hints = {
+            "40001": "请检查参数格式",
+            "40004": "时间范围超限，请缩小区间或分批查询",
+            "40102": "令牌缺失、无效、过期或已撤销，不要重试",
+            "40301": f"令牌缺少 {scope} 权限，请在门户重新授权",
+            "40306": "需要 Wellness Plus 或 Wellness Go 会员",
+            "40401": "资源不存在或不可访问",
+            "42901": "用户请求限流，请等待窗口重置",
+            "50000": "服务内部错误，请稍后退避重试",
+            "50301": "用户信息暂不可用，请稍后退避重试",
+        }
+        hint = hints.get(str(code))
+        if hint:
+            detail += f"；{hint}"
+        if response.status_code == 429 or str(code) == "42901":
+            for name in ("X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset"):
+                if name in response.headers:
+                    detail += f"；{name}={response.headers[name]}"
+        raise RuntimeError(detail.replace(ACCESS_TOKEN, "[REDACTED]"))
 
-    result = {
-        "code": payload.get("code"),
-        "message": payload.get("message"),
-        "data": payload.get("data"),
-        "trace_id": payload.get("trace_id"),
-        "server_time": payload.get("server_time"),
-    }
+    # 保留原始字段和分页游标，不为缺失的字段补 null。
+    result = payload
     serialized = json_dumps(result)
     if len(serialized) > MAX_RESPONSE_CHARS:
         raise RuntimeError(
@@ -204,21 +213,26 @@ def get_workouts(
     limit: int = 20,
     source: Optional[str] = None,
     next_token: Optional[str] = None,
-    language: str = "zh-CN",
+    language: str = "en",
 ) -> dict[str, Any]:
     """
     查询训练记录列表，按训练开始时间倒序，使用游标分页。需要 workouts:read 权限。
 
     参数：
-    - start：ISO 8601 起始时间（含）。首页必填，与 end 间隔不超过 60 天。
-    - end：ISO 8601 结束时间（不含），默认当前时间。
+    - start：训练开始时间下界（含），默认 end 前 7 天，与 end 间隔不超过 60 天。
+    - end：训练开始时间上界（不含），默认当前时间。与训练结束时间无关。
     - limit：每页条数 1-100，默认 20。
     - source：训练产生方式，单个取值，不区分大小写：monster（Gym Monster / Gym Pal / Ultra）、
-      bike（VeloNix）、ai（AI 生成或手动录入）、general（综合训练：Strap / 手动 / NANO）、all（全部来源）。
+      bike（VeloNix）、ai（AI 生成）、general（综合训练：Strap / 手动 / NANO）、all（全部来源）。
       不传时接口默认 monster，只会返回 Gym Monster / Pal / Ultra 的训练；需要全部来源请传 all。
     - next_token：上一页响应 data.next_token。翻页时以其为准，start/end/source 会被忽略。
-    - language：返回内容语言，zh-CN 或 en，默认 zh-CN。
+    - language：返回内容语言，zh-CN 或 en，默认 en。
 
+    start/end 接受带时区的 ISO 8601 或 yyyy-MM-dd（用户时区零点）。
+    exercise_count 是已训练动作数，duration_milli 为毫秒，mechanical_work_kj 是机械做功，
+    calorie_kcal 为热量。自由训练列表统一为 Free Lift，具体划船或滑雪类型见详情。
+    total_volume_kg 为各组重量乘次数的总和。distance 按 distance_unit 解读（km 或 m）。
+    timezone_offset 为训练开始时的用户时区偏移；sport_type 仅适用于手环和手动记录。
     响应 data 为 {"records": [...], "next_token": "..."}；next_token 为空表示没有下一页。
     """
     _check_language(language)
@@ -226,12 +240,7 @@ def get_workouts(
     if next_token and next_token.strip():
         params["next_token"] = next_token.strip()
         return _request("GET", "/v1/workouts", params)
-    if not start:
-        raise ValueError("首页查询必须提供 start（ISO 8601，例如 2026-10-01T00:00:00Z）")
-    end_value = end.strip() if end else _now_iso()
-    _validate_range(start, end_value, MAX_RANGE_DAYS["workouts"], "训练记录")
-    params["start"] = start.strip()
-    params["end"] = end_value
+    params.update(_range_params(start, end, "workouts"))
     if source:
         if "," in source:
             raise ValueError("source 只接受单个取值；需要全部来源请传 all")
@@ -246,14 +255,17 @@ def get_workouts(
 
 
 @mcp.tool
-def get_workout_detail(workout_id: str, language: str = "zh-CN") -> dict[str, Any]:
+def get_workout_detail(workout_id: str, language: str = "en") -> dict[str, Any]:
     """
     根据 workout_id 获取单次训练详情（含 exercises、sets、逐组重量/次数/功率等）。
     需要 workoutdetail:read 权限。
 
     - workout_id：形如 course_1832456，取自 get_workouts 的 records[].id
-    - language：返回内容语言，zh-CN 或 en，默认 zh-CN
+    - language：返回内容语言，zh-CN 或 en，默认 en
 
+    set_count 含未训练动作和未训练组，exercises[].set_count 也含未训练组。
+    mechanical_work_kj 为机械做功（kJ）；组内 weight_kg 为最大负重，repetitions 为完成次数。
+    自由训练详情区分 Free Rowing、Target Rowing、Free Skiing、Target Skiing，其余为 Free Lift。
     与列表相比额外包含：avg/max_heart_rate、avg/max_power_w、avg/max_cadence、avg/max_speed、
     speed_unit、avg/min/max_pace、pace_unit、步频步幅、normalized_power_w、intensity_factor、
     training_stress_score、power_to_weight、ftp_w/best_ftp_w、阻力、爬升、左右平衡，
@@ -275,7 +287,7 @@ def get_workout_detail(workout_id: str, language: str = "zh-CN") -> dict[str, An
 
 @mcp.tool
 def get_training_goals(
-    start: str,
+    start: Optional[str] = None,
     end: Optional[str] = None,
     status: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -283,19 +295,15 @@ def get_training_goals(
     查询训练目标列表，按目标开始时间倒序，一次性返回（不分页）。需要 workouts:read 权限。
 
     参数：
-    - start：ISO 8601 起始时间（含），作用于目标开始时间，必填。
-    - end：ISO 8601 结束时间（不含），默认当前时间，与 start 间隔不超过 366 天。
+    - start：目标开始时间下界（含），默认 end 前 7 天。
+    - end：上界（不含），默认当前时间，跨度最多 366 天。起止均支持带时区的 ISO 8601 或 yyyy-MM-dd（用户时区零点）。
     - status：目标状态，逗号分隔，可选 in_progress、paused、ended；不传则不过滤。
 
     响应 records 字段含 goal_type（muscle_building / fat_loss / ai_training /
     cardio_improvement）、status、start_time、end_time、paused_at、
     total_duration_sec、total_calorie_kcal、total_volume_kg。
     """
-    if not start or not start.strip():
-        raise ValueError("start 不能为空（ISO 8601，例如 2026-07-01T00:00:00Z）")
-    end_value = end.strip() if end else _now_iso()
-    _validate_range(start, end_value, MAX_RANGE_DAYS["training-goals"], "训练目标")
-    params: dict[str, Any] = {"start": start.strip(), "end": end_value}
+    params = _range_params(start, end, "training-goals")
     if status:
         values = [x.strip() for x in status.split(",") if x.strip()]
         invalid = sorted(set(values) - VALID_GOAL_STATUSES)
@@ -321,8 +329,8 @@ def get_body_metrics() -> dict[str, Any]:
     - 心率：max_heart_rate、resting_heart_rate（夜间静息心率）
     记录顺序：有测量时间的按 measured_at 倒序在前，训练累计与最大心率在最后；
     measured_at 对 1RM 指标是力量分数最后更新时刻，对训练累计与最大心率不返回。
-    unit 随用户单位设置：质量与训练容量/1RM 为 kg 或 lb，身高与围度为 cm 或 in；
-    体脂为 %、FFMI 为 kg/m2、训练时长为 s、卡路里为 kcal、总做功为 J、心率为 bpm、BMI 不返回。
+    质量与训练容量/1RM 为 kg，身高与围度为 cm；
+    体脂为 %、FFMI 为 kg/m2、训练时长为 s、卡路里为 kcal、总做功为 J、心率为 bpm、BMI 不返回 unit。
     无数据的指标不返回（训练累计为 0 也不返回）。
     """
     return _request("GET", "/v1/body-metrics")
@@ -335,7 +343,7 @@ def get_body_fat_measurement(limit: int = 20) -> dict[str, Any]:
 
     - limit：条数 1-100，默认 20
 
-    只返回含体成分数据（骨骼肌量）的测量，未注册账号的家庭成员测量被排除。
+    created_at 为测量时刻（UTC），部分记录可能只有体重等基础字段。
     响应 records 字段：id、created_at、updated_at、biological_sex、age、height_cm、body_score、
     body_type（thin/lean/lean_muscular/slim/muscular/standard/athletic/slightly_overweight/
     overweight/heavy/hidden_obesity）、obesity_level、standard_weight_kg、weight_kg、bmi、
@@ -349,7 +357,7 @@ def get_body_fat_measurement(limit: int = 20) -> dict[str, Any]:
 
 
 @mcp.tool
-def get_daily_metrics(metric: str, start: str, end: Optional[str] = None) -> dict[str, Any]:
+def get_daily_metrics(metric: str, start: Optional[str] = None, end: Optional[str] = None) -> dict[str, Any]:
     """
     查询速境手环测量的每日健康指标，每天一条，按日期倒序，一次性返回（不分页）。
     需要 body:read 权限。
@@ -357,13 +365,13 @@ def get_daily_metrics(metric: str, start: str, end: Optional[str] = None) -> dic
     参数：
     - metric：指标，必填。可选 walking_asymmetry（步行不对称，%）、hrv（HRV，ms）、
       night_hrv（夜间心率变异性，ms）、blood_oxygen（血氧饱和度，%）、heart_rate（心率，bpm）、
-      respiratory_rate（呼吸频率，breaths/min）、vo2max（最大摄氧量，mL/kg/min）、
+      respiratory_rate（夜间呼吸频率，breaths/min）、vo2max（最大摄氧量，mL/kg/min）、
       skin_temperature（皮肤温度，°C）
-    - start：ISO 8601 起始时间（含），必填
-    - end：ISO 8601 结束时间（不含），默认当前时间，与 start 间隔不超过 183 天
+    - start：起始时间（含），默认 end 前 7 天
+    - end：结束时间（不含），默认当前时间，跨度最多 183 天。起止均支持带时区的 ISO 8601 或 yyyy-MM-dd（用户时区零点）。
 
     响应 records 字段：date（用户时区 yyyy-MM-dd）、metric_type、daily_latest、
-    daily_minimum、daily_maximum、daily_average、unit。无测量数据的日期不返回。
+    daily_minimum、daily_maximum、daily_average、unit。无测量数据的日期不返回，最新值及极值不可用时省略。
     """
     key = (metric or "").strip().lower().replace("-", "_")
     key = {"vo2_max": "vo2max", "heartrate": "heart_rate"}.get(key, key)
@@ -371,35 +379,29 @@ def get_daily_metrics(metric: str, start: str, end: Optional[str] = None) -> dic
         raise ValueError(
             f"不支持的 metric：{metric}；可选值：{'、'.join(sorted(VALID_DAILY_METRICS))}"
         )
-    if not start or not start.strip():
-        raise ValueError("start 不能为空（ISO 8601，例如 2026-09-23T00:00:00Z）")
-    end_value = end.strip() if end else _now_iso()
-    _validate_range(start, end_value, MAX_RANGE_DAYS["daily-metrics"], "每日指标")
-    return _request(
-        "GET", f"/v1/daily-metrics/{quote(key, safe='')}",
-        {"start": start.strip(), "end": end_value},
-    )
+    return _request("GET", f"/v1/daily-metrics/{key}", _range_params(start, end, "daily-metrics"))
 
 
 @mcp.tool
-def get_sleep(limit: int = 10, end: Optional[str] = None) -> dict[str, Any]:
+def get_sleep(limit: int = 30, end: Optional[str] = None, start: Optional[str] = None) -> dict[str, Any]:
     """
-    查询睡眠数据，每天一条，从 end 之前最近的一天开始倒序返回。需要 sleep:read 权限。
+    按用户时区的归属日期 assigned_date 查询睡眠，每天一条，按日期倒序返回。需要 sleep:read 权限。
 
-    - limit：天数 1-30，默认 10
-    - end：ISO 8601 结束时间（不含），默认当前时间
+    - limit：1-30，默认 30。仅返回区间内有记录的日期，不从区间外补齐，不分页。
+    - start：归属日期下界（含），默认 end 前 7 天。
+    - end：归属日期上界（含），默认当前时间，最多比 start 晚 30 天。即使为零点也包含当天。
+    起止均支持带时区的 ISO 8601 或 yyyy-MM-dd（用户时区零点）。
+    查询单日时将 start 和 end 设为同一天，例如 start="2026-10-23", end="2026-10-23"。
 
     响应 records 字段：assigned_date（睡眠结束所在用户时区日期 yyyy-MM-dd）、
     sleep_start_time、sleep_end_time、total_sleep_duration_min（总睡眠，不含清醒）、
     core_sleep_duration_min（浅睡）、deep_sleep_duration_min（深睡）、
     rem_sleep_duration_min（REM）、unclassified_sleep_duration_min（未分类）、
-    awake_duration_min（清醒）。不返回 user_id；时长均为分钟、两位小数；
-    无睡眠数据的日期不返回，某个睡眠阶段无数据时该字段也不返回。
+    awake_duration_min（清醒）。时长均为分钟，最多两位小数。
+    无未分类片段时 unclassified_sleep_duration_min 为 0。起止时间排除未入睡的卧床时间。
     """
     params: dict[str, Any] = {"limit": _limit(limit, 30)}
-    if end:
-        _parse_iso(end, "end")
-        params["end"] = end.strip()
+    params.update(_range_params(start, end, "sleep"))
     return _request("GET", "/v1/sleep", params)
 
 
@@ -409,7 +411,7 @@ def get_devices() -> dict[str, Any]:
     获取当前账号已绑定的设备，最近活跃的在前。需要 devices:read 权限。
 
     响应 records 字段：model（如 Gym Monster、Gym Pal、VeloNix、Speediance Strap）、
-    nickname、binding_status（恒为 bound）、last_active_at。
+    nickname、binding_status（恒为 bound）、last_active_at（最后登录或绑定时间，UTC）。
     """
     return _request("GET", "/v1/devices")
 
