@@ -24,12 +24,12 @@
 | `get_sleep` | `GET /v1/sleep` | `sleep:read` |
 | `get_devices` | `GET /v1/devices` | `devices:read` |
 
-> 早期版本的 `GET /v1/heart-rate` 与 `GET /v1/hrv` 已由 `GET /v1/daily-metrics/{metric}` 取代并暂停对外，本项目同步移除对应工具，改为通过 `get_daily_metrics(metric="heart_rate" | "hrv")` 查询。
+> 本文介绍本地 stdio 服务。`SPEEDIANCE_BASE_URL` 指向账号所在区域的 Open API 根地址，只填协议和域名，不加 `/v1` 或 `/mcp`。例如中国区使用 `https://openapi-cn.speediance.com`。
 
 ## 2. 环境要求
 
 - Python 3.10 或更高版本
-- 可访问 `https://open.speediance.com` 的网络
+- 可访问对应区域 Open API 的网络
 - 门户生成的个人访问令牌（access token），以及对应接口的 scope
 - 支持 MCP 的 Codex CLI
 
@@ -40,7 +40,7 @@
 ```bash
 mkdir -p ~/mcp-servers/speediance
 cd ~/mcp-servers/speediance
-# 将 speediance_mcp.py 放入此目录
+# 将 speediance_mcp.py 和 requirements.txt 放入此目录
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
@@ -52,7 +52,7 @@ pip install -r requirements.txt
 ```powershell
 mkdir "$HOME\mcp-servers\speediance"
 cd "$HOME\mcp-servers\speediance"
-# 将 speediance_mcp.py 放入此目录
+# 将 speediance_mcp.py 和 requirements.txt 放入此目录
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -67,7 +67,7 @@ pip install "fastmcp>=2.0,<3.0" "httpx>=0.27,<1.0"
 
 ## 4. 配置环境变量
 
-程序读取以下环境变量：
+程序从进程环境读取以下变量。`.env.example` 仅作参考，程序不会自动加载 `.env`。
 
 | 变量 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
@@ -132,10 +132,10 @@ SPEEDIANCE_MAX_RESPONSE_CHARS = "30000"
 codex mcp list
 ```
 
-如果列表中出现 `speediance`，说明 Codex 已读取到该 MCP 配置。然后在 Codex 对话中询问：
+列表出现 `speediance` 表示配置已加载。先调用 `get_user_profile` 确认授权和账号，再查询其他数据。例如在 Codex 中输入
 
 - “调用 Speediance 获取当前用户资料。”
-- “查询我最近 30 天的训练记录。”
+- “查询我最近 30 天所有来源的训练记录，读取全部分页。”
 - “查询我的最新身体指标。”
 - “查询最近 7 天的每日心率。”
 
@@ -150,24 +150,27 @@ codex mcp list
 
 ## 7. 工具调用示例
 
-以下是自然语言示例，实际参数由 Codex 根据你的问题生成。所有时间均为 ISO 8601 UTC，例如 `2026-10-01T00:00:00Z`；如需使用 `+08:00` 这类数字时区偏移，客户端会自动做 URL 编码。
+以下 JSON 是工具参数。按用户所在时区查询自然日时，建议使用 `yyyy-MM-dd`。也可传带时区的 ISO 8601 时间，如 `2026-10-01T00:00:00Z` 或 `2026-10-01T08:00:00+08:00`。HTTP 客户端会自动编码偏移量中的 `+`。
+
+成功响应的 `code` 为 `0`。列表位于 `data.records`，时间戳使用 UTC。没有值的业务字段通常直接省略。健康指标和睡眠只返回速境硬件来源的数据，第三方同步记录不在查询范围内。统计时保留缺测日期，避免将其计为零。
 
 ### 7.1 用户资料
 
 “获取当前账号资料。”
 
-对应工具：`get_user_profile`，返回 `user_id`、`nickname`、`biological_sex`、`date_of_birth`、`age`（不含手机号、邮箱等敏感字段）。建议先用它确认 token 有效。
+`get_user_profile` 无需参数。返回昵称 `nickname`、生理性别 `biological_sex` 和周岁 `age`。未设置性别或出生日期时省略相应字段。响应不含用户 ID、出生日期、手机号或邮箱。
 
 ### 7.2 训练列表
 
 “查询 2026 年 10 月 1 日至 10 月 31 日的训练记录，最多每页 50 条。”
 
-对应工具参数示例：
+`get_workouts` 按训练开始时间倒序返回，仅用 `start_time` 筛选。以下示例覆盖用户当地 10 月全月的所有训练来源。
 
 ```json
 {
-  "start": "2026-10-01T00:00:00Z",
-  "end": "2026-11-01T00:00:00Z",
+  "start": "2026-10-01",
+  "end": "2026-11-01",
+  "source": "all",
   "limit": 50,
   "language": "zh-CN"
 }
@@ -181,13 +184,15 @@ codex mcp list
 |---|---|
 | `monster` | Gym Monster / Gym Pal / Gym Monster Ultra |
 | `bike` | VeloNix |
-| `ai` | AI 生成或手动录入 |
+| `ai` | AI 生成 |
 | `general` | 综合训练（Strap / 手动 / NANO） |
 | `all` | 全部来源 |
 
 注意：不传 `source` 时只返回 Gym Monster / Pal / Ultra 的训练记录；需要跨设备、跨来源的全量数据时请显式传 `source="all"`。
 
-响应记录字段包括 `id`（如 `course_1832456`，用于查详情）、`start_time`、`end_time`、`timezone_offset`、`training_mode`、`training_name`、`training_source`、`device_type`、`device_name`、`sport_type`、`course_id`、`course_name`、`distance`、`distance_unit`、`duration_milli`、`total_volume_kg`、`set_count`、`calorie_kcal`、`energy_kj`。
+响应记录字段包括 `id`（如 `course_1832456`，用于查详情）、`start_time`、`end_time`、`timezone_offset`、`training_mode`、`training_name`、`training_source`、`device_type`、`device_name`、`sport_type`、`course_id`、`course_name`、`distance`、`distance_unit`、`duration_milli`、`total_volume_kg`、`exercise_count`、`calorie_kcal`、`mechanical_work_kj`。
+
+`exercise_count` 是已训练动作数。`mechanical_work_kj` 是机械做功（kJ），与消耗热量 `calorie_kcal` 分开统计。距离按 `distance_unit` 解读。
 
 ### 7.3 训练详情
 
@@ -197,11 +202,13 @@ codex mcp list
 
 参数：
 - `workout_id`：训练记录 ID，取自训练列表
-- `language`：`zh-CN` 或 `en`
+- `language`：`zh-CN` 或 `en`，列表与详情均默认 `en`。
 
-除列表字段外，还包含 `avg_heart_rate`、`max_heart_rate`、`avg_power_w`、`max_power_w`、`avg_cadence`、`max_cadence`、`avg_speed`、`max_speed`、`speed_unit`、`avg_pace`、`min_pace`、`max_pace`、`pace_unit`、步幅、`step_count`、`normalized_power_w`、`intensity_factor`、`training_stress_score`、`power_to_weight`、`ftp_w`、`best_ftp_w`、阻力、爬升、`left_balance_percent` / `right_balance_percent`，以及 `session_number`、`effective_stimulation_percent`、`completion_rate_percent`、`heart_rate_source`。
+详情中的 `set_count` 统计所有动作的总组数，包含未训练动作和未训练组。`exercises[].set_count` 同样包含未训练组。统计实际完成量时请核对每组的 `repetitions`（完成次数）和 `weight_kg`（组内最大负重）。
 
-`exercises` 按训练顺序给出（单车、Strap、手动等无动作的训练为空数组），`sets` 除重量、次数、功率、时长、休息外，还可能包含 `target_repetitions`、`distance_m`、`pace_sec_per_500m`、`stroke_rate_spm`、`avg_pull_n`、`avg_speed_mps`，以及按次展开的 `base_weight_kg`、`extra_weight_kg`、`average_load_kg` 与左右向心速度/功率数组（无逐次数据时为 null）。由于含逐次数组，详情响应体可能较大。
+自由训练在列表中统一显示为 `Free Lift`，详情可区分自由或目标划船、滑雪。根据训练类型，详情还可包含机械做功 `mechanical_work_kj`、心率、功率、配速、训练压力和完成率等。
+
+`exercises[].sets[]` 可包含每组的时长、休息时间以及逐次负重、速度和功率数组。没有逐次数据时省略相应字段。若单条详情超出本地响应大小限制，可调整 `SPEEDIANCE_MAX_RESPONSE_CHARS`。
 
 ### 7.4 训练目标
 
@@ -211,12 +218,12 @@ codex mcp list
 
 ```json
 {
-  "start": "2026-07-01T00:00:00Z",
+  "start": "2026-07-01",
   "status": "in_progress,paused"
 }
 ```
 
-`start` 必填，与 `end` 间隔不超过 366 天；`status` 可选 `in_progress`、`paused`、`ended`。响应含 `goal_type`（`muscle_building` / `fat_loss` / `ai_training` / `cardio_improvement`）、`total_duration_sec`、`total_calorie_kcal`、`total_volume_kg` 等。
+按目标开始时间筛选，早于区间开始的目标即使仍在进行也可能不返回。`status` 可选 `in_progress`、`paused`、`ended`。响应含 `goal_type`（`muscle_building` / `fat_loss` / `ai_training` / `cardio_improvement`）、`total_duration_sec`、`total_calorie_kcal`、`total_volume_kg` 等。
 
 ### 7.5 身体指标
 
@@ -224,11 +231,11 @@ codex mcp list
 
 对应工具：`get_body_metrics`
 
-返回 `records`，每个指标一条 `{user_id, metric, value, unit, measured_at}`，覆盖体成分（体重、身高、BMI、体脂率、去脂体重、FFMI、骨量、骨骼肌量）、训练累计（总时长、总容量、总卡路里、总做功）、围度、各部位估算 1RM，以及最大心率与全天静息心率。
+每个 `metric` 只返回最新的 `value`，各项测量日期可能不同。可查询体成分、围度、分部位估算 1RM、训练累计、最大心率及夜间静息心率。
 
-- 记录顺序：有测量时间的按 `measured_at` 倒序在前，训练累计与最大心率在最后（`measured_at` 为 null）。
-- 单位随用户设置：质量类与训练容量/1RM 为 `kg` 或 `lb`，身高与围度为 `cm` 或 `in`；体脂 `%`、FFMI `kg/m2`、训练时长 `s`、卡路里 `kcal`、总做功 `J`、心率 `bpm`、BMI 为 null。
-- 无数据的指标不返回（训练累计为 0 也不返回）。
+- `measured_at` 表示测量时间，1RM 使用力量分数最后更新时间。训练累计和最大心率省略该字段。
+- 质量、训练容量和 1RM 用 `kg`，身高和围度用 `cm`，体脂率用 `%`，FFMI 用 `kg/m2`，心率用 `bpm`。BMI 省略 `unit`。
+- 累计训练时长用秒，热量用 `kcal`，累计做功 `total_energy` 用焦耳（J）。与单次训练的 `mechanical_work_kj` 对比前需换算单位。
 
 ### 7.6 体脂秤测量记录
 
@@ -240,19 +247,19 @@ codex mcp list
 { "limit": 10 }
 ```
 
-返回最近 `limit` 条（1-100，默认 20）全身成分数据：体重、BMI、体脂率、肌肉量、脂肪量、去脂体重、骨骼肌量、FFMI、内脏脂肪指数、皮下脂肪、体水分、蛋白质、骨量、基础代谢、腰臀等围度、四肢与躯干脂肪/肌肉量、`body_type`、`body_score`、`device_name`。质量字段恒为 kg、长度字段恒为 cm，与用户单位设置无关。只返回含体成分数据（骨骼肌量）的测量，未注册账号的家庭成员测量被排除。
+返回最近 `limit` 条（1-100，默认 20）测量记录，`created_at` 为测量时间。可用字段包括体重、BMI、体脂率、肌肉量、脂肪量、去脂体重、骨骼肌量、FFMI、内脏脂肪指数、皮下脂肪、体水分、蛋白质、骨量、基础代谢、腰臀等围度、四肢与躯干脂肪/肌肉量、`body_type`、`body_score`、`device_name`。质量字段恒为 kg、长度字段恒为 cm，与用户单位设置无关。未测得的指标可能省略。按日期分析时需自行筛选返回记录，最多可取最近 100 条。
 
 ### 7.7 每日健康指标（心率、HRV、血氧、VO2 max 等）
 
-“查询 2026 年 9 月 23 日至 10 月 23 日每天的心率。”
+“查询 2026 年 10 月 17 日至 10 月 23 日每天的心率。”
 
 对应工具：`get_daily_metrics`
 
 ```json
 {
   "metric": "heart_rate",
-  "start": "2026-09-23T00:00:00Z",
-  "end": "2026-10-23T00:00:00Z"
+  "start": "2026-10-17",
+  "end": "2026-10-24"
 }
 ```
 
@@ -261,26 +268,35 @@ codex mcp list
 | metric | 含义 | 单位 |
 |---|---|---|
 | `walking_asymmetry` | 步行不对称 | `%` |
-| `hrv` | HRV | `ms` |
+| `hrv` | 心率变异性 | `ms` |
+| `night_hrv` | 夜间心率变异性 | `ms` |
 | `blood_oxygen` | 血氧饱和度 | `%` |
 | `heart_rate` | 心率 | `bpm` |
-| `respiratory_rate` | 呼吸频率 | `breaths/min` |
+| `respiratory_rate` | 夜间呼吸频率 | `breaths/min` |
 | `vo2max` | 最大摄氧量 | `mL/kg/min` |
 | `skin_temperature` | 皮肤温度 | `°C` |
 
-`start` 必填，与 `end` 间隔不超过 183 天。每天一条：`date`（用户时区日期）、`metric_type`、`daily_latest`、`daily_minimum`、`daily_maximum`、`daily_average`、`unit`；无测量数据的日期不返回。
+`metric` 必填，建议使用表中的小写值。按用户当地日期 `date` 倒序返回，每天一条，包含 `metric_type`、`daily_average` 和 `unit`。`daily_latest`、`daily_minimum` 和 `daily_maximum` 在不可用时省略。
 
 ### 7.8 睡眠
 
-“获取最近 20 条睡眠数据。”
+`get_sleep` 根据睡眠结束时用户所在时区的日期 `assigned_date` 筛选。**起止日期都包含在内，即使 `end` 是零点也包含当天。** 跨夜睡眠归到醒来的那一天。
 
-对应工具：`get_sleep`
+查询 2026 年 10 月 23 日这一天的睡眠，将 `start` 和 `end` 设为同一天。
 
-参数：
-- `limit`：天数 1 到 30，默认 10
-- `end`：可选 ISO 8601 结束时间，默认当前时间
+```json
+{"start": "2026-10-23", "end": "2026-10-23"}
+```
 
-响应含 `assigned_date`（睡眠结束在用户时区的日期）、`sleep_start_time`、`sleep_end_time`、`total_sleep_duration_min`（总睡眠，不含清醒）、`core_sleep_duration_min`（浅睡）、`deep_sleep_duration_min`（深睡）、`rem_sleep_duration_min`、`unclassified_sleep_duration_min`、`awake_duration_min`；时长均为分钟、保留两位小数。睡眠接口不分页，无睡眠数据的日期不返回。
+查询 10 月 17 日至 23 日共 7 天的睡眠。对比上一节，查同一周的每日心率时，`end` 要填 10 月 24 日。
+
+```json
+{"start": "2026-10-17", "end": "2026-10-23", "limit": 7}
+```
+
+`limit` 只控制最多返回多少条记录。服务按归属日期倒序返回，不会从区间外补齐。只传 `limit=30` 仍使用默认日期范围。要查询连续 30 个自然日，请将 `start` 设为 `end` 前 29 天。
+
+`sleep_start_time` 和 `sleep_end_time` 是 UTC 时间戳。`total_sleep_duration_min` 为不含清醒的净睡眠分钟数。浅睡、深睡、REM、未分类和清醒时长分别为 `core_sleep_duration_min`、`deep_sleep_duration_min`、`rem_sleep_duration_min`、`unclassified_sleep_duration_min` 和 `awake_duration_min`，最多两位小数。没有未分类片段时该项为 0。
 
 ### 7.9 绑定设备
 
@@ -288,31 +304,32 @@ codex mcp list
 
 对应工具：`get_devices`
 
-返回 `model`、`nickname`、`binding_status`（恒为 `bound`）、`last_active_at`，最近活跃的在前。
+返回 `model`、`nickname`、`binding_status`（恒为 `bound`）、`last_active_at`（最近一次登录或绑定时间）。未设置昵称时省略 `nickname`。
 
 ## 8. 参数与边界校验
 
-MCP Server 会在请求 API 前执行以下校验：
+四个支持时间范围的工具均可省略 `start` 和 `end`。默认 `end` 为当前时间，`start` 为 `end` 前 7 天。纯日期由服务端按用户时区零点解析。日期和时间戳混用时，区间校验交给服务端。
 
-- 时间必须是带时区的 ISO 8601 格式，例如 `2026-10-01T00:00:00Z` 或 `2026-10-01T08:00:00+08:00`。
-- `end` 必须晚于 `start`。
-- 查询区间上限：训练记录 60 天、训练目标 366 天、每日指标 183 天。
-- `limit` 必须为整数：`get_workouts` 与 `get_body_fat_measurement` 为 1-100（默认 20），`get_sleep` 为 1-30（默认 10）。
-- `language` 仅允许 `zh-CN` 或 `en`。
-- `source` 仅允许 `monster`、`bike`、`ai`、`general`、`all`（不区分大小写，单个取值，不要传逗号列表）；`status` 仅允许 `in_progress`、`paused`、`ended`。
-- `metric` 仅允许文档列出的 7 个指标（客户端会把大小写、`-` 与 `vo2_max` 归一化）。
-- 首页查训练记录必须提供 `start`；带 `next_token` 翻页时以游标为准。
+| 工具 | 筛选依据 | 日期边界 | 最大起止间隔 | 条数与分页 |
+|---|---|---|---|---|
+| `get_workouts` | 训练开始时间 | 含起不含止 | 60 天 | `limit` 1–100，默认 20，游标分页 |
+| `get_training_goals` | 目标开始时间 | 含起不含止 | 366 天 | 不分页 |
+| `get_daily_metrics` | 每日指标 | 含起不含止 | 183 天 | 不分页 |
+| `get_sleep` | 睡眠归属日期 | 包含首尾，允许同日 | 30 天 | `limit` 1–30，默认 30，不分页 |
+
+前三项要求 `end` 晚于 `start`。睡眠的起止日期若相隔 30 天，实际覆盖 31 个自然日，最多返回其中最近的 30 条记录。
 
 ## 9. 错误码与排查
 
 | code | HTTP | 含义 | 处理方式 |
 |---|---|---|---|
 | 40001 | 400 | 参数缺失或格式错误 | 按提示修正参数，注意区间上限差异 |
+| 40004 | 400 | 时间跨度超限 | 按第 8 节的边界拆分查询 |
 | 40102 | 401 | token 缺失、无效、过期或已撤销 | 不要重试，向门户重新生成令牌 |
 | 40301 | 403 | token 缺少接口所需 scope | 按工具表检查授权范围 |
-| 40306 | 403 | 账号不是 Wellness+ / Wellness Go 会员 | 非会员不能创建/刷新令牌，已有令牌也无法调用接口；先开通会员 |
+| 40306 | 403 | 需要 Wellness 会员资格 | 非会员不能创建/刷新令牌，已有令牌也无法调用接口；先开通会员 |
 | 40401 | 404 | 资源不存在或无权访问 | 检查 workout_id 与 base URL |
-| 42901 | 429 | 用户维度限流（默认 100 次 / 15 分钟） | 等待响应头 `X-RateLimit-Reset`（Unix 秒）后重试 |
+| 42901 | 429 | 用户维度限流（默认 100 次 / 15 分钟，以平台配置为准） | 等待响应头 `X-RateLimit-Reset`（Unix 秒）后重试 |
 | 50000 / 50301 | 500 / 503 | 服务端临时错误 | 退避后重试 |
 
 常见现象排查：
@@ -323,7 +340,7 @@ MCP Server 会在请求 API 前执行以下校验：
 | 请求超时 | 网络或服务端响应慢 | 检查网络，适当增加 timeout |
 | 响应过大 | 查询范围或记录数量过多 | 减少 limit、缩短时间范围；训练记录用 next_token 分页 |
 | MCP 工具未出现 | Codex 配置或 Python 路径错误 | 检查 TOML、绝对路径并重启 Codex |
-| 查不到心率/HRV | 仍在使用旧接口思路 | 改用 `get_daily_metrics`，`metric` 传 `heart_rate` / `hrv` |
+| 查不到心率/HRV | 日期范围或数据来源不匹配 | 确认速境手环在查询期间有记录，检查 `heart_rate`、`hrv` 或 `night_hrv` |
 
 业务错误信息会保留 `code`、`message` 与 `trace_id`；`trace_id` 可在门户「请求日志」中检索，反馈问题请一并提供。
 
@@ -338,14 +355,9 @@ MCP Server 会在请求 API 前执行以下校验：
 5. 不要把完整健康数据响应复制到公开 issue 或群聊。
 6. 若 token 泄露，立即在门户刷新令牌（签发即轮换旧令牌）。
 
-## 11. 当前版本说明与已知限制
+## 11. 适用范围
 
-- 这是基于门户《speediance-open-api.md》（面向 AI Agent 的接口说明）编写的客户端适配器，不代表 Speediance 官方 SDK。
-- 仅封装文档列出的 9 个 GET 接口，不包含写入、删除或设备控制能力。
-- 文档不包含 token 申请/刷新流程，因此需要预先准备有效 token。
-- 只有 `get_workouts` 支持游标分页；其余列表接口一次性返回全部结果。
-- 返回内容语言默认按 `zh-CN` 传递，可通过工具参数改为 `en`。
-- 未在本地拥有真实 API token 的情况下，无法验证线上账号权限、真实返回字段和数据完整性；部署前建议先用只读账号联调。
+本地适配器提供文档列出的 9 个只读 GET 接口。访问令牌需提前在门户准备。只有 `get_workouts` 支持游标分页，体脂秤与睡眠查询均受 `limit` 限制。
 
 ## 12. 项目文件
 
